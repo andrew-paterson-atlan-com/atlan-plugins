@@ -13,6 +13,26 @@ from .common import (  # noqa: F401
     Result,
 )
 
+_BOUND = re.compile(r"\(SELECT (MIN|MAX)\(cs\.[^)]+\) FROM ([^\s)]+) cs\)")
+
+
+def _bound_gotcha(res: Result) -> None:
+    """The caveat every object compiled with a visual-context bound carries
+    (`_Parser._context_bound`). The bound is the whole of a table the statement does not group
+    or filter by, which is the DAX value at this statement's grain. A consumer that adds a
+    grouping or filter reaching that table (a breakdown by month) must bound each slice by its
+    own lowest and highest value instead; kept as it is, the bound stays the whole table."""
+    tables = sorted({m.group(2) for m in _BOUND.finditer(res.sql or "")})
+    if not tables:
+        return
+    note = (f"the date range bound reads the whole of {', '.join(tables)}, which is the "
+            f"model's value at this statement's grain only: a breakdown or filter that reaches "
+            f"{'that table' if len(tables) == 1 else 'those tables'} (by month, by year) must "
+            f"bound each slice by its own lowest and highest value instead")
+    if note not in res.gotchas:
+        res.gotchas.append(note)
+
+
 def compile_unit(unit: dict, rules, dialect: str, *, table_sql: dict[str, str] | None = None,
                  **kw) -> Result:
     """One question unit -> one statement (`_compile_unit`, which documents every argument),
@@ -20,6 +40,12 @@ def compile_unit(unit: dict, rules, dialect: str, *, table_sql: dict[str, str] |
     view's own calculations (`visual_matrix`) is read off the view's matrix, each level of it
     compiled here (readers/visualcalc.py)."""
     inner = kw.pop("_inner", False)
+    if _DIALECT.get() != dialect:
+        token = _DIALECT.set(dialect)
+        try:
+            return compile_unit(unit, rules, dialect, table_sql=table_sql, _inner=inner, **kw)
+        finally:
+            _DIALECT.reset(token)
     own = _unique_aliases(unit)
     if own and any((_ALIASES.get() or {}).get(k) != v for k, v in own.items()):
         token = _ALIASES.set({**(_ALIASES.get() or {}), **own})
@@ -37,6 +63,8 @@ def compile_unit(unit: dict, rules, dialect: str, *, table_sql: dict[str, str] |
             _hoisted(res, rules, dialect)
         return res
     res = _compile_unit(unit, rules, dialect, **kw)
+    if res.sql and "engine.dax_context_bound" in (res.rules_used or []):
+        _bound_gotcha(res)
     if res.sql and table_sql:
         res.sql = _read_statements(res.sql, table_sql)
     if res.sql and unit.get("totals"):
@@ -1688,6 +1716,7 @@ from .statements import (  # noqa: E402
     _ident,
     _measure_alias,
     _ALIASES,
+    _DIALECT,
     _constant_share,
     _unique_aliases,
 )

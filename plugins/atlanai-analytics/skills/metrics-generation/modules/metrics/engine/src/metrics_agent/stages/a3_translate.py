@@ -142,13 +142,40 @@ def _parsed(res, dialect: str):
     return res
 
 
-# A measure read as `[Name]` (not `Table[Name]`, a column): what another measure depends on.
-_MEASURE_REF = re.compile(r"(?<![\w'\]])\[([^\]]+)\]")
+# How a formula names another measure, by its language: DAX `[Name]` (not `Table[Name]`, a
+# column), a Tableau calculation `[Name]` (also how it names a column, so only a name that is
+# one of the unit's dropped measures counts), LookML `${name}`. A language not listed names
+# no dependency here: the measure was compiled alone, which already reads what it reads.
+_MEASURE_REFS = {
+    "dax": re.compile(r"(?<![\w'\]])\[([^\]]+)\]"),
+    "tableau-calc": re.compile(r"\[([^\]]+)\]"),
+    "lookml": re.compile(r"\$\{\s*([\w.]+)\s*\}"),
+}
 
 
-def split_measures(u: dict, compile_, res, max_chars: int = 0):
-    """A unit whose statement is refused, longer than `max_chars`, or leaves out a measure
-    that compiles on its own, as the statements its measures do compile in: (parts,
+def _measure_refs(m: dict) -> set[str]:
+    """The names a measure's formula reads as other measures, lower-cased, in its language."""
+    pat = _MEASURE_REFS.get(str(m.get("formula_language") or "").lower())
+    if not pat:
+        return set()
+    return {x.strip().lower() for x in pat.findall(str(m.get("formula") or ""))}
+
+
+# Compiles `split_measures` may spend per measure of a unit while packing: about 3n is enough
+# to pack a folder whose measures mostly share statements; past it, statements stay as halving
+# left them. A bound on time, never on what compiles.
+_PACK_BUDGET = 4
+
+
+def _size(sql: str) -> int:
+    """A statement's size as a destination measures it: UTF-8 bytes, not characters, so a
+    statement with multi-byte text is not under the cap and over the limit."""
+    return len((sql or "").encode("utf-8"))
+
+
+def split_measures(u: dict, compile_, res, max_bytes: int = 0):
+    """A unit whose statement is refused, longer than `max_bytes` (UTF-8), or leaves out a
+    measure that compiles on its own, as the statements its measures do compile in: (parts,
     dropped), or None where nothing changes.
 
     ONE MEASURE MUST NOT COST ITS NEIGHBOURS. A unit is often a whole display folder, and the
@@ -157,9 +184,9 @@ def split_measures(u: dict, compile_, res, max_chars: int = 0):
     refused every other measure of the folder with it. Here each measure is compiled alone
     (`compile_`, the reader's own compile of a unit); a measure that fails alone is dropped
     with ITS OWN reason, and so is every measure of the unit that reads a dropped one
-    (`[Name]`). The rest are packed, in the unit's order, into as few statements as compile
-    together, each within `max_chars` (0: no cap); a measure that only compiles alone is a
-    statement of its own.
+    (`_measure_refs`, in the formula's own language). The rest are packed, in the unit's order, into statements that compile
+    together, each within `max_bytes` (0: no cap), in at most about 3n compiles; a measure
+    that only compiles alone is a statement of its own.
 
     `parts` is [(the unit with the part's measures, its compiled result)]; the first part
     names every dropped measure in its `untranslatable` (and is then partial), so the gap
@@ -179,7 +206,7 @@ def split_measures(u: dict, compile_, res, max_chars: int = 0):
             seen_compiles[key] = raw_compile(sub_unit)
         return seen_compiles[key]
     refused = res.coverage == _sockets.REFUSED or not res.sql
-    too_big = bool(max_chars) and not refused and len(res.sql) > max_chars
+    too_big = bool(max_bytes) and not refused and _size(res.sql) > max_bytes
 
     def sub(keep: list) -> dict:
         return {**u, "measures": list(keep)}
@@ -202,7 +229,7 @@ def split_measures(u: dict, compile_, res, max_chars: int = 0):
             return None
 
     def fits(r, group: list) -> bool:
-        return (ok(r) and (not max_chars or len(r.sql) <= max_chars)
+        return (ok(r) and (not max_bytes or _size(r.sql) <= max_bytes)
                 and not left_out(r) & {str(m.get("name")) for m in group})
 
     alone: dict[int, object] = {}
@@ -218,8 +245,7 @@ def split_measures(u: dict, compile_, res, max_chars: int = 0):
     while changed:
         changed = False
         for i in sorted(alone):
-            hit = sorted({x.strip().lower() for x in _MEASURE_REF.findall(
-                str(ms[i].get("formula") or ""))} & gone)
+            hit = sorted(_measure_refs(ms[i]) & gone)
             if hit:
                 del alone[i]
                 dropped.append((ms[i], f"it reads measure [{hit[0]}], which is left out"))
@@ -235,19 +261,40 @@ def split_measures(u: dict, compile_, res, max_chars: int = 0):
     elif len(kept) == 1:
         groups.append([kept, alone[sorted(alone)[0]], True])
     else:
-        for i in sorted(alone):
-            for g in groups:
-                if g[2]:
-                    continue
-                r = compile_(sub(g[0] + [ms[i]]))
-                if fits(r, g[0] + [ms[i]]):
-                    g[0].append(ms[i])
-                    g[1] = r
-                    break
-                if ok(r) and not left_out(r) & {str(m.get("name")) for m in g[0] + [ms[i]]}:
-                    g[2] = True      # compiles together, but is full: no more room
-            else:
-                groups.append([[ms[i]], alone[i], False])
+        # PACKED IN HALVES, THEN MERGED WITHIN A BUDGET. Trying each measure against each
+        # open group compiled about n^2/2 times when few measures share a statement (2,146
+        # compiles for 65 measures). A run of measures that compiles together, within the
+        # cap, is one statement; one that does not is split in two and each half packed the
+        # same way: at most 2n compiles. Each resulting statement then joins the first earlier
+        # one it compiles with, while the compiles stay within `_PACK_BUDGET` per measure;
+        # past it, a statement is kept as it is. The budget bounds the time, never a measure:
+        # every measure that compiles alone has a statement either way.
+        index = {id(ms[i]): i for i in alone}
+        order = {id(m): i for i, m in enumerate(ms)}
+        budget = _PACK_BUDGET * len(ms)
+
+        def pack(run: list) -> list[list]:
+            if len(run) == 1:
+                return [[run, alone[index[id(run[0])]], False]]
+            r = compile_(sub(run))
+            if fits(r, run):
+                return [[run, r, False]]
+            mid = len(run) // 2
+            return pack(run[:mid]) + pack(run[mid:])
+        def merge(g: list) -> bool:
+            """Join `g` to the first earlier statement it compiles with, within the budget."""
+            for prev in groups:
+                if len(seen_compiles) >= budget:
+                    return False
+                joined = sorted(prev[0] + g[0], key=lambda m: order[id(m)])    # unit's order
+                r = compile_(sub(joined))
+                if fits(r, joined):
+                    prev[0], prev[1] = joined, r
+                    return True
+            return False
+        for g in pack(kept):
+            if not merge(g):
+                groups.append(g)
     parts = [(sub(g[0]), g[1]) for g in groups]
     first = parts[0][1]
     for m, why in dropped:
@@ -316,19 +363,32 @@ def body(ctx: stage.Ctx) -> None:
     seen_ids: set[str] = set()
     # A statement longer than this is split by its measures (`split_measures`): a saved
     # query is published whole, and a destination refuses one past its size limit.
-    max_chars = int(ctx.policy.get("compiler.max_statement_chars") or 0)
-    graded_units: list[dict] = []
+    max_bytes = int(ctx.policy.get("compiler.max_statement_bytes") or 0)
+    # One row per unit, however many statements its measures were split over: the report's
+    # `quality.counts` counts units, as `compiled` does.
+    graded_units: dict[str, dict] = {}
     graded_measures: dict[tuple, dict] = {}
 
     def _grade(u: dict, cid: str | None, q: dict, untrans: list[dict],
-               own_gotchas: list[str]) -> None:
+               own_gotchas: list[str], unit_row: bool = True) -> None:
         """One widget's compile grade, and each of its measures': a construct left out counts
-        against the measure it is in only, when the compiler says which."""
+        against the measure it is in only, when the compiler says which. A unit split over
+        several statements keeps one row, at its worst part's grade; a measure left out of a
+        split (`unit_row` False) is graded as a measure only, since the part that names it
+        already carries the unit's gap."""
         names = [str(m.get("name") if isinstance(m, dict) else m)
                  for m in u.get("measures") or []]
-        graded_units.append({"unit_id": u["unit_id"], "candidate_id": cid,
-                             "grade": q["grade"], "reason": q["reason"],
-                             "measures": names})
+        if unit_row:
+            row = graded_units.get(u["unit_id"])
+            if row is None:
+                graded_units[u["unit_id"]] = {"unit_id": u["unit_id"], "candidate_id": cid,
+                                              "grade": q["grade"], "reason": q["reason"],
+                                              "measures": names}
+            else:
+                if _quality.worst([row["grade"], q["grade"]], ctx.policy) != row["grade"]:
+                    row["grade"], row["reason"] = q["grade"], q["reason"]
+                row["candidate_id"] = row["candidate_id"] or cid
+                row["measures"] += [n for n in names if n not in row["measures"]]
         named = {str(g.get("in_measure")) for g in untrans or [] if g.get("in_measure")}
         for m in names:
             mq = q
@@ -345,10 +405,10 @@ def body(ctx: stage.Ctx) -> None:
                                         "units": (have or {}).get("units", [])}
             graded_measures[key]["units"].append(u["unit_id"])
 
-    def _grade_refused(u: dict, reason: str) -> None:
+    def _grade_refused(u: dict, reason: str, unit_row: bool = True) -> None:
         _grade(u, None, _quality.compile_grade(
             coverage=_sockets.REFUSED, reason=reason, untranslatable=[], gotchas=[],
-            provisional_rules=[], policy=ctx.policy), [], [])
+            provisional_rules=[], policy=ctx.policy), [], [], unit_row)
 
     def _translate_one(u: dict, res, part: int | None) -> None:
         nonlocal n_partial, n_provisional
@@ -515,6 +575,12 @@ def body(ctx: stage.Ctx) -> None:
                     # The bounded block C3 reads. Carried on the candidate so C3 needs no
                     # second artifact and no file read.
                     "bi_context": u.get("bi_context"),
+                    # The columns the compiler numbered because two measures' names give one
+                    # alias (`cost_usd`, `cost_usd_2`): what reads a column back to its measure
+                    # (`bi_tags.definitions`) must use this map, not the bare alias.
+                    **({"column_aliases": own_aliases} if (own_aliases := slugs.
+                       unique_column_aliases([m.get("name") for m in u.get("measures") or []]))
+                       else {}),
                     # WHAT THE MODEL DECLARES about the metric this statement computes, when it
                     # declares anything: it travels with the statement to X1-X3, which hold a
                     # card built from it to it. Absent for a model that declares nothing.
@@ -578,11 +644,11 @@ def body(ctx: stage.Ctx) -> None:
             split = split_measures(
                 u, lambda s, reader=reader, model=model: _parsed(reader.compile_unit(
                     s, rules, dialect, model=model), dialect), _parsed(res, dialect),
-                max_chars)
+                max_bytes)
             if split is not None:
                 pieces, dropped = split
                 for m, why in dropped:
-                    _grade_refused({**u, "measures": [m]}, why)
+                    _grade_refused({**u, "measures": [m]}, why, unit_row=False)
         for part, (u, res) in enumerate(pieces):
             _translate_one(u, res, part if len(pieces) > 1 else None)
 
@@ -608,8 +674,8 @@ def body(ctx: stage.Ctx) -> None:
         # Each widget's and each measure's grade from the compile; the candidate carries the
         # final one (A4 adds the witness).
         "quality": {
-            "counts": _quality.counts(g["grade"] for g in graded_units),
-            "widgets": sorted(graded_units, key=lambda g: g["unit_id"]),
+            "counts": _quality.counts(g["grade"] for g in graded_units.values()),
+            "widgets": sorted(graded_units.values(), key=lambda g: g["unit_id"]),
             "measures": [dict(graded_measures[k],
                               units=sorted(set(graded_measures[k]["units"])))
                          for k in sorted(graded_measures, key=lambda k: (str(k[0]), k[1]))],

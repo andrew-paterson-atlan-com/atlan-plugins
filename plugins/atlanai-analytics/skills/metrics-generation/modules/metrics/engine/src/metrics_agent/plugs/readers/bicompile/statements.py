@@ -50,22 +50,38 @@ _DAX_AGGREGATES = {"SUM", "AVERAGE", "MIN", "MAX", "COUNT", "COUNTA", "COUNTROWS
 _SIMPLE_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
 
 
+# The dialect of the statement being compiled, set by `compile_unit` for the whole compile:
+# which character quotes a column name. Double quotes in the standard dialects (Snowflake,
+# DuckDB, Postgres, Redshift); a backtick where a double quote is a string (Databricks and
+# Spark by default, BigQuery, MySQL).
+_DIALECT: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "bicompile_dialect", default=None)
+_BACKTICK_DIALECTS = frozenset({"databricks", "spark", "spark2", "hive", "bigquery", "mysql"})
+
+
+def _quoted(name: str) -> str:
+    """`name` as a quoted identifier in the dialect being compiled (`_DIALECT`)."""
+    if str(_DIALECT.get() or "").lower() in _BACKTICK_DIALECTS:
+        return "`" + name.replace("`", "``") + "`"
+    return '"' + name.replace('"', '""') + '"'
+
+
 def _ident(name: str) -> str:
-    """A column name as SQL text: bare when it is a plain LOWERCASE identifier, double-quoted
-    (and case-preserved) otherwise. `Account ID` and `Continuity %` are not legal bare
+    """A column name as SQL text: bare when it is a plain LOWERCASE identifier, quoted in the
+    dialect's way (`_quoted`, case-preserved) otherwise. `Account ID` and `Continuity %` are not legal bare
     identifiers; `Pod` is, but a bare name folds to POD, and a query that aliased the column
     as the quoted `"Pod"` has no column POD — so any uppercase letter means quote."""
     if _SIMPLE_IDENT.match(name) and name == name.lower():
         return name
-    return '"' + name.replace('"', '""') + '"'
+    return _quoted(name)
 
 
 def _legal(name: str) -> str:
-    """A column name as written when it is a legal bare identifier, else double-quoted.
+    """A column name as written when it is a legal bare identifier, else quoted (`_quoted`).
     Unlike `_ident` it never quotes a bare name for its case (`ACCOUNT_ID` stays as written,
     folding as the warehouse folds it); it only quotes what cannot parse bare (`Close Date`,
     `ai maturity level`), which before was emitted as is and refused as unparseable SQL."""
-    return name if _SIMPLE_IDENT.match(name) else '"' + name.replace('"', '""') + '"'
+    return name if _SIMPLE_IDENT.match(name) else _quoted(name)
 
 
 # The unit being compiled's own aliases for measures whose names share one (`_unique_aliases`):
@@ -88,24 +104,9 @@ def _unique_aliases(unit: dict) -> dict[str, str]:
     as an earlier measure's (`Cost $` and `Cost ($)` are both `cost_usd`): each later one is
     numbered (`cost_usd_2`), never an alias any measure of the unit has. Two columns of one
     name in one SELECT are rejected by the warehouse, or read as the wrong one by whatever
-    reads the statement. Empty when every measure's alias is its own."""
-    names = list(dict.fromkeys(str(m.get("name") or "") for m in unit.get("measures") or []
-                               if m.get("name")))
-    base = {n: slugs.column_alias(n) for n in names}
-    taken = set(base.values())
-    seen: set[str] = set()
-    out: dict[str, str] = {}
-    for n in names:
-        a = base[n]
-        if a not in seen:
-            seen.add(a)
-            continue
-        k = 2
-        while f"{a}_{k}" in taken:
-            k += 1
-        out[n] = f"{a}_{k}"
-        taken.add(out[n])
-    return out
+    reads the statement. Empty when every measure's alias is its own. A3 records the same map
+    on the statement (`provenance.bi.column_aliases`), so `bi_tags` reads columns back by it."""
+    return slugs.unique_column_aliases([m.get("name") for m in unit.get("measures") or []])
 
 
 def _native_colmap(columns: dict) -> dict[str, str]:
@@ -122,6 +123,30 @@ def _native_colmap(columns: dict) -> dict[str, str]:
     return colmap
 
 
+def _share_ratio(toks: list) -> tuple[list, list] | None:
+    """(numerator, denominator) of a formula that is one ratio, `DIVIDE(x, y[, alt])` or
+    `x / y` with no other operator at its top level, else None."""
+    head, inner = _call_head(toks)
+    if head == "DIVIDE":
+        args = _split_top(inner)
+        if len(args) not in (2, 3):
+            return None
+        return _strip_parens(args[0]), _strip_parens(args[1])
+    depth, cut = 0, None
+    for i, (k, v) in enumerate(toks):
+        if k == "lparen":
+            depth += 1
+        elif k == "rparen":
+            depth -= 1
+        elif k == "op" and depth == 0:
+            if v != "/" or cut is not None:
+                return None
+            cut = i
+    if cut is None or cut == 0 or cut == len(toks) - 1:
+        return None
+    return _strip_parens(toks[:cut]), _strip_parens(toks[cut + 1:])
+
+
 def _constant_share(m: dict, unit: dict, ctx: "_UnitContext", measures: dict[str, str] | None,
                     table_of: dict[str, str] | None) -> str | None:
     """Why a share of total is 1 on every row of this statement, else None.
@@ -131,20 +156,32 @@ def _constant_share(m: dict, unit: dict, ctx: "_UnitContext", measures: dict[str
     `c` (or, for a whole table removed, by any column of `T`) there is no filter to remove:
     both sides are the same number and the ratio is 1 (or its alternate) on every row. That
     is not the measure the model defines, which means something only where `c` is in the
-    context, so it is refused by name rather than published as a constant."""
+    context, so it is refused by name rather than published as a constant.
+
+    The ratio is read after a formula that is only a measure reference is replaced by that
+    measure, and in either spelling: `DIVIDE(x, y)` or `x / y`. The denominator's filter
+    remover can be `REMOVEFILTERS`, `ALL` or `ALLSELECTED`: a statement without `c` has no
+    selection on `c` either, so all three leave the same number."""
     if m.get("formula_language") != "dax" or not m.get("formula"):
         return None
     try:
         toks = _strip_parens(tokenize(m["formula"]))
     except CompileError:
         return None
-    head, inner = _call_head(toks)
-    if head != "DIVIDE":
+    for _ in range(8):                      # `[Share]` -> the measure it names, a few deep
+        if not (len(toks) == 1 and toks[0][0] == "col" and measures):
+            break
+        f = measures.get(_column_ref(toks[0][1]).lower())
+        if not f:
+            break
+        try:
+            toks = _strip_parens(tokenize(f))
+        except CompileError:
+            return None
+    ratio = _share_ratio(toks)
+    if not ratio:
         return None
-    args = _split_top(inner)
-    if len(args) not in (2, 3):
-        return None
-    num, den = _strip_parens(args[0]), _strip_parens(args[1])
+    num, den = ratio
     dhead, dinner = _call_head(den)
     if dhead != "CALCULATE":
         return None
@@ -169,7 +206,7 @@ def _constant_share(m: dict, unit: dict, ctx: "_UnitContext", measures: dict[str
     removed: list[tuple[str, str | None]] = []       # (model table, column or None)
     for f in dargs[1:]:
         fhead, finner = _call_head(_strip_parens(f))
-        if fhead not in ("REMOVEFILTERS", "ALL") or not finner:
+        if fhead not in ("REMOVEFILTERS", "ALL", "ALLSELECTED") or not finner:
             return None
         for a in _split_top(finner):
             if len(a) != 1:

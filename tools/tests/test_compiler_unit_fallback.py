@@ -92,9 +92,10 @@ class CompilerUnitFallbackTest(unittest.TestCase):
         parts, dropped = a3_translate.split_measures(u, compile_, whole)
         self.assertEqual([m['name'] for m, _why in dropped], ['Store Label'])
         self.assertIn('CONCATENATEX', dropped[0][1])
-        # Two date columns cannot share one statement: each gets its own, the rest packed in.
+        # Two date columns cannot share one statement: two statements, in the unit's order,
+        # every measure but the dropped one in exactly one of them.
         self.assertEqual([names(p) for p, _r in parts],
-                         [['Sales', 'Sales YTD', 'Orders'], ['Shipped YTD']])
+                         [['Sales', 'Sales YTD'], ['Shipped YTD', 'Orders']])
         for _p, r in parts:
             self.assertTrue(r.sql)
             self.assertNotEqual(r.coverage, sockets.REFUSED)
@@ -135,7 +136,7 @@ class CompilerUnitFallbackTest(unittest.TestCase):
         u = unit(measure('Time', 'a'), measure('Toggle', 'b'), measure('Plain', 'c'),
                  measure('Broken', 'd'))
         parts, dropped = a3_translate.split_measures(u, stub, stub(u))
-        self.assertEqual([names(p) for p, _r in parts], [['Time', 'Plain'], ['Toggle']])
+        self.assertEqual([names(p) for p, _r in parts], [['Time'], ['Toggle', 'Plain']])
         self.assertEqual([m['name'] for m, _w in dropped], ['Broken'])
         # Nothing that compiles on its own is left out: kept as it is.
         u2 = unit(measure('Plain', 'c'), measure('Broken', 'd'))
@@ -155,14 +156,17 @@ class CompilerUnitFallbackTest(unittest.TestCase):
                    for k in range(6)])
         whole = compile_(u)
         cap = len(whole.sql) // 2
-        parts, dropped = a3_translate.split_measures(u, compile_, whole, max_chars=cap)
+        parts, dropped = a3_translate.split_measures(u, compile_, whole, max_bytes=cap)
         self.assertEqual(dropped, [])
         self.assertGreater(len(parts), 1)
-        self.assertEqual(sum((names(p) for p, _r in parts), []), names(u))
+        # Every measure in exactly one statement, each statement in the unit's order.
+        self.assertEqual(sorted(sum((names(p) for p, _r in parts), [])), sorted(names(u)))
+        for p, _r in parts:
+            self.assertEqual(names(p), [n for n in names(u) if n in names(p)])
         for _p, r in parts:
             self.assertLessEqual(len(r.sql), cap)
             self.assertEqual(r.coverage, sockets.TRANSLATED)
-        self.assertIsNone(a3_translate.split_measures(u, compile_, whole, max_chars=0))
+        self.assertIsNone(a3_translate.split_measures(u, compile_, whole, max_bytes=0))
 
     # -- 2. a composite never reads a measure its inner statement left out ---------------------
     def test_a_composite_never_selects_a_column_its_inner_statement_left_out(self):
