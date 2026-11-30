@@ -117,7 +117,7 @@ parity. Publication remains the host plugin's responsibility.
 
 A metric view is a declared model. Each measure becomes one metric with the view's own
 formula, the fields it can be cut by with their comments and synonyms, and the joins that
-reach them ([declared models](../../docs/design/declared-models-contract.md)).
+reach them ([declared models](https://github.com/atlanai/atlan-plugins/blob/main/docs/metrics-engine/design/declared-models-contract.md)).
 
 The plug reads a saved definition and fetches none: the definition is returned by `DESCRIBE`
 and by no query, and the plug's read-only gate admits queries alone. Save one of these and

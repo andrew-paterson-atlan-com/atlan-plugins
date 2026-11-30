@@ -5,7 +5,7 @@
 PROVENANCE. Written for this repo; not ported. The precedent it follows is the Snowflake
 package's `semantic_view.py`: a governed model with no report layer, read into the same
 contract every other BI reader writes, so nothing downstream branches on vendor. Design:
-`docs/design/declared-models-contract.md`.
+`docs/metrics-engine/design/declared-models-contract.md` (in the repository).
 
 FOUR INPUT SHAPES, ONE READER. All carry the same YAML definition:
 
