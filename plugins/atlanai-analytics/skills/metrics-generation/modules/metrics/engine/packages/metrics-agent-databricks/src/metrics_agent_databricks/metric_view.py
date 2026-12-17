@@ -147,6 +147,12 @@ OWN_FILTER = "the filter on a measure it reads"
 # What a measure may say beside its expression without it changing the number. `window` and
 # `partition` change it, and any other key is one this reader does not know: none is skipped.
 MEASURE_WORDS = frozenset({"name", "expr", "comment", "display_name", "format", "synonyms"})
+# PROTOTYPE (off unless this is "1"): a measure this reader cannot write out as SQL over the
+# view's tables (a `window` measure, a `partition` measure, and any measure built on one) is
+# carried BY REFERENCE: the metric's table is the metric view itself and its formula is
+# `MEASURE(<name>)`, so Databricks computes it. Every other measure is read as before.
+BY_REFERENCE_ENV = "METRICS_AGENT_METRIC_VIEW_BY_REFERENCE"
+VIEW_ROLE = "metric_view"    # the role the view itself plays in the model, beside `source`
 
 _PLAIN = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 # One part of a name as it may be written: plain, or a plain name inside backticks.
@@ -522,6 +528,35 @@ def _written(tree: exp.Expression, what: str) -> str:
 
 def _is_measure_call(node: exp.Expression) -> bool:
     return isinstance(node, exp.Anonymous) and str(node.name).upper() == "MEASURE"
+
+
+def by_reference() -> bool:
+    return os.environ.get(BY_REFERENCE_ENV) == "1"
+
+
+def _quoted(name: str) -> str | None:
+    """`name` as Databricks SQL writes one column: itself when plain, in backticks otherwise,
+    None when it cannot be written (a backtick, a quote, a backslash or a line break in it)."""
+    if _PLAIN.fullmatch(name):
+        return name
+    if not name.strip() or re.search(r"[`'\"\\\n\r]", name):
+        return None
+    return f"`{name}`"
+
+
+def _measures_read(raw: Any) -> set[str]:
+    """The measures (lower) an expression names as MEASURE(x); empty when it is not read."""
+    try:
+        tree = _parse(raw, "an expression")
+    except (_Skip, RecursionError):
+        return set()
+    out = set()
+    for node in tree.find_all(exp.Anonymous):
+        args = node.expressions
+        if (_is_measure_call(node) and len(args) == 1 and isinstance(args[0], exp.Column)
+                and len(args[0].parts) == 1):
+            out.add(args[0].name.lower())
+    return out
 
 
 class _View:
@@ -1211,6 +1246,17 @@ def _read(src: pathlib.Path) -> dict[str, Any]:
         declared = []
     measures: list[dict] = []
     written_out = 0
+    # BY REFERENCE (prototype, opt-in). The view's own three-part name is what a statement
+    # reads, so it is only possible when the input carries one in plain identifiers.
+    view_name = _table(".".join(extra["three_part"])) if extra.get("three_part") else \
+        _table(extra.get("name"))
+    ref_on = by_reference()
+    ref_why = None
+    if ref_on and (view_name is None or view_name.count(".") != 2):
+        ref_why = "the input does not carry the view's catalog.schema.view name"
+    elif ref_on and VIEW_ROLE in view.roles:
+        ref_why = f"a join of the view is named `{VIEW_ROLE}`"
+    referenced: dict[str, str] = {}                   # measure (lower) -> why by reference
     for item in declared:
         if not isinstance(item, dict):
             view.notes.append("a measure that is not a mapping is not read")
@@ -1221,6 +1267,49 @@ def _read(src: pathlib.Path) -> dict[str, Any]:
             view.notes.append(f"{exc}")
             continue
         what = f"measure {mname!r}"
+        if ref_on:
+            block = next((k for k in ("window", "partition")
+                          if item.get(k) not in (None, [], {}, "")), None)
+            built_on = sorted(_measures_read(item.get("expr")) & set(referenced))
+            why = (f"a `{block}` measure" if block else
+                   f"built on MEASURE({built_on[0]}), which is carried by reference"
+                   if built_on else None)
+            if why:
+                quoted = _quoted(mname)
+                problem = (ref_why
+                           or ("shares its name with another measure"
+                               if mname.lower() in twice_measures else None)
+                           or ("has the name of a field" if mname.lower() in field_names
+                               else None)
+                           or (None if quoted else "has a name that cannot be written in SQL"))
+                if problem:
+                    view.notes.append(f"{what} is {why} and cannot be carried by reference "
+                                      f"({problem}); it is not read")
+                    view.unread.add(mname.lower())
+                    continue
+                referenced[mname.lower()] = why
+                notes_of = [{"name": "metric_view.by_reference", "value": why},
+                            {"name": "metric_view.expr", "value": str(item.get("expr"))}]
+                for k in ("window", "partition"):
+                    if item.get(k) not in (None, [], {}, ""):
+                        notes_of.append({"name": f"metric_view.{k}",
+                                         "value": json.dumps(item[k], sort_keys=True,
+                                                             default=str)})
+                m = {"name": mname, "home_table": VIEW_ROLE,
+                     "formula": f"MEASURE({VIEW_ROLE}.{quoted})",
+                     "formula_language": "sql", "aggregation_at_use_site": False,
+                     "referable": False,
+                     # WHERE THE VIEW'S OWN DEFINITION TRAVELS: the measure's `tags`
+                     # (hints, never semantics; never read by a compiler).
+                     "tags": {"annotations": notes_of}}
+                if _said(item.get("comment")):
+                    m["description"] = _said(item.get("comment"))
+                words = _words(item, what, view.notes)
+                if words:
+                    m["synonyms"] = words
+                not_carried["formats"] += bool(item.get("format"))
+                measures.append(m)
+                continue
         try:
             if item.get("window") not in (None, [], {}, ""):
                 raise _Skip(f"{what} is a window measure: its frame is applied when the view "
@@ -1306,6 +1395,8 @@ def _read(src: pathlib.Path) -> dict[str, Any]:
         raise MetricViewError(f"{src}: the metric view declares no measure this reader reads"
                               + "".join(f"\n  {n}" for n in view.notes))
 
+    referenced = {k: v for k, v in referenced.items()
+                  if any(m["name"].lower() == k for m in measures)}
     keys = extra.get("primary_keys") or {}
     tables: list[dict] = []
     for role, r in view.roles.items():
@@ -1335,6 +1426,42 @@ def _read(src: pathlib.Path) -> dict[str, Any]:
         if pk:
             entry["primary_key"] = pk
         tables.append(entry)
+
+    if referenced:
+        # THE VIEW ITSELF, as one more table of the model: a measure carried by reference is
+        # computed over it, and can be cut by every field the view lists, under the field's
+        # own name. A field is a column of the view whether or not this reader could write
+        # its expression out, so every named field is listed.
+        cat, sch, obj = view_name.split(".")
+        vcols, seen = [], set()
+        for item in fields:
+            fname = item.get("name") if isinstance(item, dict) else None
+            if not isinstance(fname, str) or not fname.strip():
+                continue
+            fname = fname.strip()
+            quoted = _quoted(fname)
+            if fname.lower() in twice_fields or fname.lower() in seen or quoted is None:
+                view.notes.append(f"field {fname!r} is not offered to the measures carried "
+                                  f"by reference (its name is used twice or cannot be "
+                                  f"written in SQL)")
+                continue
+            seen.add(fname.lower())
+            col = {"name": fname, "data_type": types.get(fname.lower()), "role": "dimension",
+                   "is_calculated": False, "source_column": quoted}
+            if _said(item.get("comment")):
+                col["description"] = _said(item.get("comment"))
+            vcols.append(col)
+        tables.append({
+            "name": view_name, "logical_name": VIEW_ROLE, "columns": vcols,
+            "source_lineage": {"connection": None, "database": cat, "schema": sch,
+                               "object": obj.lower(), "object_kind": "metric_view",
+                               "raw_expression": view_name, "published_datasource": None}})
+        view.notes.append(
+            f"{len(referenced)} measure(s) are carried by reference: MEASURE(<name>) over the "
+            f"view {view_name} itself, cut by the view's fields under their own names. The "
+            f"view's own expression and its window or partition block travel in the "
+            f"measure's tags, as text: "
+            + ", ".join(sorted(m["name"] for m in measures if m["name"].lower() in referenced)))
 
     facts: dict[str, Any] = {
         "contract_version": "1.0", "vendor": VENDOR, "source_file": str(src),

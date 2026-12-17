@@ -1346,6 +1346,59 @@ class MetricViewReaderTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn(said, self.refused(text, name))
 
+    def test_prototype_a_window_or_partition_measure_is_carried_by_reference_only_when_asked(self):
+        view = textwrap.dedent('''
+            version: 1.1
+            source: demo.sales.orders
+            dimensions:
+              - name: Region
+                expr: region
+              - name: Order Month
+                expr: DATE_TRUNC('MONTH', o_orderdate)
+            measures:
+              - name: revenue
+                expr: SUM(revenue)
+              - name: Revenue All Regions
+                expr: SUM(revenue)
+                window:
+                  - order: Region
+                    range: all
+              - name: region_share
+                expr: MEASURE(revenue) / MEASURE(`Revenue All Regions`)
+              - name: revenue_per_region
+                expr: SUM(revenue)
+                partition:
+                  include: [Region]
+                  outer_aggregate: AVG
+        ''')
+        ddl = 'CREATE VIEW demo.sales.orders_mv\nWITH METRICS\nLANGUAGE YAML\nAS $$\n' + view + '$$'
+        path = self.view(ddl, 'by_reference.sql')
+        self.assertNotIn(MV.VIEW_ROLE, [t.get('logical_name') for t in MV.parse(path)['tables']])   # off by default
+        os.environ[MV.BY_REFERENCE_ENV] = '1'
+        self.addCleanup(os.environ.pop, MV.BY_REFERENCE_ENV, None)
+        facts = MV.parse(path)
+        jsonschema.validate(public(facts), self.schema)
+        d = self.declared(facts)
+        self.assertEqual(d['revenue']['formula'], 'SUM(demo.sales.orders.revenue)')               # as before
+        self.assertEqual(d['Revenue All Regions']['formula'], 'MEASURE(demo.sales.orders_mv.`Revenue All Regions`)')
+        for name in ('region_share', 'revenue_per_region'):
+            self.assertEqual(d[name]['formula'], f'MEASURE(demo.sales.orders_mv.{name})')
+            self.assertEqual((d[name]['entity'], d[name]['source'], d[name]['grain'], d[name]['joins']),
+                             ('demo.sales.orders_mv', 'demo.sales.orders_mv', [], []))
+            # The view's fields under their own names, a truncated date included.
+            self.assertEqual([x['sql'] for x in d[name]['dimensions']],
+                             ['demo.sales.orders_mv.Region', 'demo.sales.orders_mv.`Order Month`'])
+        tags = {m['name']: {a['name']: a['value'] for a in m['tags']['annotations']}
+                for m in facts['measures'] if m.get('tags')}
+        self.assertEqual(tags['revenue_per_region']['metric_view.partition'],
+                         '{"include": ["Region"], "outer_aggregate": "AVG"}')
+        self.assertEqual(tags['region_share']['metric_view.expr'], 'MEASURE(revenue) / MEASURE(`Revenue All Regions`)')
+        self.assertIn('3 measure(s) are carried by reference', self.notes(facts))
+        # A YAML file carries no catalog.schema.view name, so nothing can be carried by reference.
+        bare = MV.parse(self.view(view, 'bare.yaml'))
+        self.assertEqual([m['name'] for m in bare['measures']], ['revenue'])
+        self.assertIn("does not carry the view's catalog.schema.view name", self.notes(bare))
+
 
 @unittest.skipUnless(DEPENDENCIES, 'needs the metrics engine dependencies (sqlglot, PyYAML, jsonschema, duckdb)')
 class MetricViewInputTest(unittest.TestCase):
