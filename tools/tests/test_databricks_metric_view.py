@@ -466,6 +466,137 @@ class MetricViewReaderTest(unittest.TestCase):
                      "the view declares no key"):
             self.assertIn(said, notes)
 
+    def test_a_level_of_detail_measure_is_not_read_as_its_plain_expression(self):
+        # `partition` sets the grain a measure is computed at. Its expression alone is another number.
+        facts = self.read("""
+            version: 1.1
+            source: demo.sales.orders
+            fields:
+              - name: company
+                expr: company
+              - name: customer
+                expr: o_custkey
+            measures:
+              - name: sales
+                expr: SUM(amount)
+              - name: market_sales
+                expr: SUM(amount)
+                partition:
+                  exclude: [company]
+              - name: share
+                expr: MEASURE(sales) / MEASURE(market_sales)
+              - name: avg_per_customer
+                expr: SUM(amount)
+                partition:
+                  include: [customer]
+                  outer_aggregate: AVG
+              - name: empty_blocks
+                expr: MAX(amount)
+                partition: {}
+                window: []
+              - name: weighted
+                expr: MIN(amount)
+                weighting: by_customer
+        """)
+        self.assertEqual(sorted(self.declared(facts)), ['empty_blocks', 'sales'])
+        notes = self.notes(facts)
+        for said in ("measure 'market_sales' is a level of detail measure (`partition`): the grain it is "
+                     "computed at is applied when the view is queried; it is not read",
+                     "measure 'share' reads MEASURE(market_sales), which is not read",
+                     "measure 'avg_per_customer' is a level of detail measure (`partition`)",
+                     "measure 'weighted' has a `weighting` this reader does not know, so it cannot say what "
+                     "that does to the number"):
+            self.assertIn(said, notes)
+        self.assertIn('2 measure(s) (2 declared, 4 not read)', notes)
+
+    def test_a_filter_on_a_measure_is_written_into_each_of_its_aggregates(self):
+        # `MEASURE(x) FILTER (WHERE c)` is `x` over the rows where `c` holds. SQL takes a FILTER on an
+        # aggregate only, so with `x` written out, `c` goes into every aggregate of `x`.
+        facts = self.read("""
+            version: 1.1
+            source: demo.sales.orders
+            filter: o_region = 'EU'
+            fields:
+              - name: status
+                expr: o_status
+              - name: Order Priority
+                expr: o_priority
+            measures:
+              - name: sales
+                expr: SUM(amount)
+              - name: orders
+                expr: COUNT(1)
+              - name: avg_order
+                expr: MEASURE(sales) / MEASURE(orders)
+              - name: urgent_sales
+                expr: SUM(amount) FILTER (WHERE `Order Priority` = 'URGENT')
+              - name: done_sales
+                expr: MEASURE(sales) FILTER (WHERE status = 'F')
+              - name: done_avg_order
+                expr: MEASURE(avg_order) FILTER (WHERE status = 'F')
+              - name: done_urgent_sales
+                expr: MEASURE(urgent_sales) FILTER (WHERE status = 'F')
+              - name: done_urgent_avg_order
+                expr: MEASURE(done_avg_order) FILTER (WHERE `Order Priority` = 'URGENT')
+              - name: done_index
+                expr: (MEASURE(avg_order) FILTER (WHERE status = 'F')) / MEASURE(avg_order) * 100
+        """)
+        d = self.declared(facts)
+        t, eu = 'demo.sales.orders', "(demo.sales.orders.o_region = 'EU')"
+        # A field whose name needs quoting is written as its expression, in brackets.
+        done, urgent = f"{t}.o_status = 'F'", f"({t}.o_priority) = 'URGENT'"
+        self.assertEqual(d['done_sales']['formula'], f"(SUM({t}.amount) FILTER(WHERE ({done}) AND {eu}))")
+        self.assertEqual(d['done_avg_order']['formula'],
+                         f"((SUM({t}.amount) FILTER(WHERE ({done}) AND {eu})) / "
+                         f"(COUNT(1) FILTER(WHERE ({done}) AND {eu})))")
+        # A filter the measure already has stays, and the new one is added to it.
+        self.assertEqual(d['done_urgent_sales']['formula'],
+                         f"(SUM({t}.amount) FILTER(WHERE (({urgent}) AND ({done})) AND {eu}))")
+        self.assertEqual(d['done_urgent_avg_order']['formula'],
+                         f"(((SUM({t}.amount) FILTER(WHERE (({done}) AND ({urgent})) AND {eu})) / "
+                         f"(COUNT(1) FILTER(WHERE (({done}) AND ({urgent})) AND {eu}))))")
+        # Only the measure the filter is on takes it.
+        self.assertEqual(d['done_index']['formula'],
+                         f"(((SUM({t}.amount) FILTER(WHERE ({done}) AND {eu})) / "
+                         f"(COUNT(1) FILTER(WHERE ({done}) AND {eu})))) / "
+                         f"((SUM({t}.amount) FILTER(WHERE {eu[1:-1]})) / "
+                         f"(COUNT(1) FILTER(WHERE {eu[1:-1]}))) * 100")
+        # Every formula is SQL a warehouse reads: no FILTER is left on anything but an aggregate.
+        for name, declared_ in d.items():
+            tree = sqlglot.parse_one(declared_['formula'], read='databricks')
+            for node in tree.find_all(sqlglot.exp.Filter):
+                self.assertIsInstance(node.this, sqlglot.exp.AggFunc, name)
+        # Where the filter cannot be shown to reach all of the measure, the measure is not read.
+        facts = self.read("""
+            version: 1.1
+            source: demo.sales.orders
+            fields:
+              - name: status
+                expr: o_status
+            measures:
+              - name: wide
+                expr: MY_UDAF(amount)
+              - name: done_wide
+                expr: MEASURE(wide) FILTER (WHERE status = 'F')
+              - name: mixed
+                expr: SUM(amount) * MAX(o_rate) + o_fee
+              - name: done_mixed
+                expr: MEASURE(mixed) FILTER (WHERE status = 'F')
+              - name: any_flag
+                expr: ANY(o_flag)
+              - name: done_any
+                expr: MEASURE(any_flag) FILTER (WHERE status = 'F')
+        """)
+        self.assertEqual(sorted(self.declared(facts)), ['any_flag', 'mixed', 'wide'])
+        notes = self.notes(facts)
+        for said in ("measure 'done_wide' calls MY_UDAF, which may aggregate: the filter on a measure it reads "
+                     "cannot be written into it; it is not read",
+                     "measure 'done_mixed' reads `o_fee` outside every aggregate this reader recognises, so the "
+                     "filter on a measure it reads could not be applied to all of it; it is not read",
+                     "measure 'done_any' uses ANY, SOME or ALL, which this reader does not recognise as an "
+                     "aggregate: the filter on a measure it reads cannot be written into it; it is not read"):
+            self.assertIn(said, notes)
+
     def test_a_computed_field_with_a_columns_name_drops_what_reads_the_column(self):
         facts = self.read('''
             version: 1.1

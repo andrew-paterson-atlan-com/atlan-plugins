@@ -184,7 +184,14 @@ Not read, each named in the run's reader notes:
 - a join whose source is not a table name, or whose `using` is not a list of plain column
   names, with everything that reads it; a one-to-many join; a join condition that is not
   equalities between its two tables;
-- window measures and measures built on them;
+- window measures, level of detail measures (a `partition` block, with `include`, `exclude`
+  or `outer_aggregate`) and measures built on either: the frame or the grain is applied when
+  the view is queried, so the expression alone is another number;
+- a measure with a key the reader does not know (anything but `name`, `expr`, `comment`,
+  `display_name`, `format`, `synonyms`, `window` and `partition`);
+- a measure that puts a filter on a measure it reads (`MEASURE(x) FILTER (WHERE ...)`), when
+  the filter cannot be shown to reach all of `x`. Where it can, the filter is written into
+  each aggregate of `x`, beside any filter that aggregate already has;
 - an expression that reads a `parameters` entry or holds a parameter marker (`:name`, `?`);
 - wildcard fields, columns that need quoting, and an expression that is more than one
   expression or holds a query or a lambda;

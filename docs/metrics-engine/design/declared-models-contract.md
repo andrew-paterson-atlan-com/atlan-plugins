@@ -261,7 +261,10 @@ contract above. Where a metric view differs from a semantic view, the reader set
   `provenance.observed_in`, which the Trident metric contract already has. Any reader may state
   `url`; none is ever built from a name alone.
 
-Refused by name, in the reader's notes: a window measure and every measure built on one, an
+Refused by name, in the reader's notes: a window measure, a level of detail measure (a
+`partition` block) and every measure built on either, a measure with a key the reader does
+not know, a filter on a measure reference that cannot be written into every aggregate of
+that measure, an
 expression that reads a `parameters` entry or holds a parameter marker (`:name`, `?`), a
 wildcard field, a column that needs quoting, an expression that is not one expression or
 holds a query or a lambda, an ordered aggregate the SQL writer would change (`PERCENTILE_CONT`

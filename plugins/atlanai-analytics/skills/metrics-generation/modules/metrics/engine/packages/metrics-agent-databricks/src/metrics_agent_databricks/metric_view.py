@@ -86,8 +86,16 @@ dropped), `UNIX_DATE` (rewritten around a date of the writer's own) and two-argu
 value (`column:key`), `IDENTIFIER()`, a measure with a field's name and a name used twice are
 not read either, each by name.
 
+**A FILTER ON A MEASURE GOES INTO ITS AGGREGATES.** `MEASURE(x) FILTER (WHERE c)` is `x` over
+the rows where `c` holds. With `x` written out, SQL takes the filter on an aggregate only, so
+`c` is written into each aggregate of `x`, beside any filter that aggregate already has. Where
+it cannot be shown to reach all of `x`, the measure is not read.
+
 **WHAT IS NOT READ, EACH SAID BY NAME** in `_reader_notes`, never dropped silently: a window
-measure and every measure built on one (its frame is applied when the view is queried), an
+measure, a level of detail measure (`partition`: its `include`, `exclude` and
+`outer_aggregate` set the grain it is computed at) and every measure built on either (the
+frame or the grain is applied when the view is queried), a measure with a key this reader
+does not know, an
 expression that names a `parameters` entry or holds a parameter marker (`:name`, `?`), a
 wildcard field, a column that needs quoting, an expression that is not one expression or that
 holds a query or a lambda, a string literal with a quote or a backslash in it (`lib/declared`
@@ -135,6 +143,10 @@ MAX_EXPANDED = 20_000        # characters of one field or measure, written out i
 MAX_VIEW_EXPANDED = 1_000_000  # characters of every measure of one view, written out in full
 MAX_PAIRS = 100_000          # fields times measures: each measure is offered every field
 FILTER = "the view's filter"
+OWN_FILTER = "the filter on a measure it reads"
+# What a measure may say beside its expression without it changing the number. `window` and
+# `partition` change it, and any other key is one this reader does not know: none is skipped.
+MEASURE_WORDS = frozenset({"name", "expr", "comment", "display_name", "format", "synonyms"})
 
 _PLAIN = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 # One part of a name as it may be written: plain, or a plain name inside backticks.
@@ -790,7 +802,26 @@ class _View:
 
         bound = tree.transform(visit, copy=True)
         self.room(bound, what)
-        return bound, reads
+        return self.own_filters(bound, what), reads
+
+    def own_filters(self, tree: exp.Expression, what: str) -> exp.Expression:
+        """`tree` with each `MEASURE(x) FILTER (WHERE c)` written as `x` with `c` in every one
+        of its aggregates, which is what the view computes. The measure's expression has
+        already taken the call's place, and SQL takes a FILTER on an aggregate only: left as it
+        is, the formula is `(a / b) FILTER (...)`, which no warehouse runs. Raises _Skip."""
+        def over_a_measure(node: exp.Expression) -> bool:
+            return isinstance(node, exp.Filter) and isinstance(node.this, exp.Paren)
+
+        while True:
+            found = next((n for n in tree.find_all(exp.Filter) if over_a_measure(n)), None)
+            if found is None:
+                return tree
+            inside = self.filtered(found.this.this, found.expression.this, what, OWN_FILTER)
+            written = exp.Paren(this=inside)
+            if found is tree:
+                tree = written
+            else:
+                found.replace(written)
 
     def size(self, tree: exp.Expression) -> int:
         """How long `tree` is as a formula once every field it names is written out, which
@@ -804,17 +835,19 @@ class _View:
             raise _Skip(f"{what} is longer than {MAX_EXPANDED:,} characters once the fields "
                         f"and measures it reads are written out")
 
-    def filtered(self, tree: exp.Expression, cond: exp.Expression, what: str) -> exp.Expression:
-        """`tree` with the view's filter written into every aggregate. Raises _Skip when the
-        filter cannot be shown to reach all of it: an aggregate could be hidden in a function
-        the parser does not know, or a column is read outside every aggregate."""
+    def filtered(self, tree: exp.Expression, cond: exp.Expression, what: str,
+                 whose: str = FILTER) -> exp.Expression:
+        """`tree` with a filter written into every aggregate: the view's (`whose` FILTER), or
+        the one a measure puts on a measure it reads (OWN_FILTER). Raises _Skip when the filter
+        cannot be shown to reach all of it: an aggregate could be hidden in a function the
+        parser does not know, or a column is read outside every aggregate."""
         if tree.find(exp.Any, exp.All):
             raise _Skip(f"{what} uses ANY, SOME or ALL, which this reader does not recognise "
-                        f"as an aggregate: the view's filter cannot be written into it")
+                        f"as an aggregate: {whose} cannot be written into it")
         unknown = sorted({str(n.name).upper() for n in tree.find_all(exp.Anonymous)})
         if unknown:
-            raise _Skip(f"{what} calls {', '.join(unknown)}, which may aggregate: the view's "
-                        f"filter cannot be written into it")
+            raise _Skip(f"{what} calls {', '.join(unknown)}, which may aggregate: {whose} "
+                        f"cannot be written into it")
         # Checked before the filter is copied into each aggregate, for the same reason.
         self.room(tree, what, sum(1 for _ in tree.find_all(exp.AggFunc)) * (self.size(cond) + 16))
 
@@ -840,7 +873,7 @@ class _View:
                         if c.find_ancestor(exp.Filter) is None})
         if loose:
             raise _Skip(f"{what} reads {', '.join(f'`{c}`' for c in loose[:3])} outside every "
-                        f"aggregate this reader recognises, so the view's filter could not be "
+                        f"aggregate this reader recognises, so {whose} could not be "
                         f"applied to all of it")
         self.room(out, what)
         return out
@@ -1192,6 +1225,15 @@ def _read(src: pathlib.Path) -> dict[str, Any]:
             if item.get("window") not in (None, [], {}, ""):
                 raise _Skip(f"{what} is a window measure: its frame is applied when the view "
                             f"is queried")
+            if item.get("partition") not in (None, [], {}, ""):
+                raise _Skip(f"{what} is a level of detail measure (`partition`): the grain "
+                            f"it is computed at is applied when the view is queried")
+            other = sorted(str(k) for k, v in item.items()
+                           if k not in MEASURE_WORDS and k not in ("window", "partition")
+                           and v not in (None, [], {}, ""))
+            if other:
+                raise _Skip(f"{what} has a `{other[0]}` this reader does not know, so it "
+                            f"cannot say what that does to the number")
             if mname.lower() in twice_measures:
                 raise _Skip(f"{what} shares its name with another measure")
             if mname.lower() in field_names:
