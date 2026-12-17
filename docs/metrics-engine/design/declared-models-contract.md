@@ -261,8 +261,15 @@ contract above. Where a metric view differs from a semantic view, the reader set
   `provenance.observed_in`, which the Trident metric contract already has. Any reader may state
   `url`; none is ever built from a name alone.
 
-Refused by name, in the reader's notes: a window measure, a level of detail measure (a
-`partition` block) and every measure built on either, a measure with a key the reader does
+Carried by reference: a window measure, a level of detail measure (a `partition` block) and
+every measure built on either. The metric's formula is `MEASURE(<view>.<measure>)` over the
+metric view itself, which is added to the model as one more table whose columns are the
+view's fields; the view's own expression, its block and what that block does to a grouping or
+a filter travel in the measure's tags as text. It needs the view's three-part name, and
+`METRICS_AGENT_METRIC_VIEW_BY_REFERENCE=0` turns it off; either way such a measure is then
+refused by name.
+
+Refused by name, in the reader's notes: a measure with a key the reader does
 not know, a filter on a measure reference that cannot be written into every aggregate of
 that measure, an
 expression that reads a `parameters` entry or holds a parameter marker (`:name`, `?`), a

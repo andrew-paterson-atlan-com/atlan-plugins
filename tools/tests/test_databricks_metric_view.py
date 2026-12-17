@@ -1346,7 +1346,7 @@ class MetricViewReaderTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn(said, self.refused(text, name))
 
-    def test_prototype_a_window_or_partition_measure_is_carried_by_reference_only_when_asked(self):
+    def test_a_window_or_partition_measure_is_carried_by_reference_unless_switched_off(self):
         view = textwrap.dedent('''
             version: 1.1
             source: demo.sales.orders
@@ -1373,9 +1373,12 @@ class MetricViewReaderTest(unittest.TestCase):
         ''')
         ddl = 'CREATE VIEW demo.sales.orders_mv\nWITH METRICS\nLANGUAGE YAML\nAS $$\n' + view + '$$'
         path = self.view(ddl, 'by_reference.sql')
-        self.assertNotIn(MV.VIEW_ROLE, [t.get('logical_name') for t in MV.parse(path)['tables']])   # off by default
-        os.environ[MV.BY_REFERENCE_ENV] = '1'
+        os.environ[MV.BY_REFERENCE_ENV] = '0'                                                     # switched off
         self.addCleanup(os.environ.pop, MV.BY_REFERENCE_ENV, None)
+        off = MV.parse(path)
+        self.assertNotIn(MV.VIEW_ROLE, [t.get('logical_name') for t in off['tables']])
+        self.assertEqual([m['name'] for m in off['measures']], ['revenue'])
+        os.environ.pop(MV.BY_REFERENCE_ENV)                                                       # on by default
         facts = MV.parse(path)
         jsonschema.validate(public(facts), self.schema)
         d = self.declared(facts)
@@ -1394,10 +1397,45 @@ class MetricViewReaderTest(unittest.TestCase):
                          '{"include": ["Region"], "outer_aggregate": "AVG"}')
         self.assertEqual(tags['region_share']['metric_view.expr'], 'MEASURE(revenue) / MEASURE(`Revenue All Regions`)')
         self.assertIn('3 measure(s) are carried by reference', self.notes(facts))
-        # A YAML file carries no catalog.schema.view name, so nothing can be carried by reference.
+        # What a grouping or a filter does to the number, in plain words, for the card's author.
+        across = ('It is computed across every value of Region: grouping by that field or filtering on it '
+                  'in a query does not change it. Every other grouping and filter applies.')
+        self.assertEqual(tags['Revenue All Regions']['metric_view.behaviour'], across)
+        self.assertEqual(tags['region_share']['metric_view.behaviour'],
+                         'It reads Revenue All Regions, and for that measure: ' + across)
+        self.assertEqual(tags['revenue_per_region']['metric_view.behaviour'],
+                         'It is computed in two steps: the expression once for each Region, then the AVG of '
+                         'those values for each row the query asks for.')
+        # A YAML file carries no catalog.schema.view name, so nothing can be carried by reference:
+        # each such measure is refused by name, as it is with the switch off.
         bare = MV.parse(self.view(view, 'bare.yaml'))
         self.assertEqual([m['name'] for m in bare['measures']], ['revenue'])
         self.assertIn("does not carry the view's catalog.schema.view name", self.notes(bare))
+        self.assertIn("measure 'Revenue All Regions' is a window measure", self.notes(bare))
+
+    def test_what_a_window_does_is_said_only_for_the_shapes_compared_on_rows(self):
+        def does(block):
+            return ' '.join(MV._behaviour(block))
+        self.assertEqual(does({'partition': {'exclude': ['Company', 'Brand']}}),
+                         'It is computed across every value of Company and Brand: grouping by those fields or '
+                         'filtering on them in a query does not change it. Every other grouping and filter applies.')
+        self.assertEqual(does({'window': [{'order': 'Company', 'range': 'all', 'semiadditive': 'last'},
+                                          {'order': 'Brand', 'range': 'all', 'semiadditive': 'last'}]}),
+                         does({'partition': {'exclude': ['Company', 'Brand']}}))
+        self.assertIn('It is a running total along Order Month: each Order Month value shows everything up to '
+                      'and including it.', does({'window': [{'order': 'Order Month', 'range': 'cumulative'}]}))
+        trailing = does({'window': [{'order': 'Order Month', 'range': 'trailing 3 month'}]})
+        self.assertIn("It covers the 3 month period(s) before each Order Month value, not counting that value's own.",
+                      trailing)
+        self.assertIn('A filter on Order Month in a query chooses which values are shown; it does not cut the '
+                      'rows the number reads.', trailing)
+        # A shape that was not compared is said so, never put in words.
+        for block in ({'window': [{'order': 'Order Month', 'range': 'leading 2 month'}]},
+                      {'window': [{'order': 'Order Month', 'range': 'current'}]},
+                      {'window': 'all'}, {'partition': {'fixed': ['Region']}}, {'partition': ['Region']}):
+            with self.subTest(block=block):
+                self.assertIn('this reader does not put in words', does(block))
+                self.assertNotIn('computed across', does(block))
 
 
 @unittest.skipUnless(DEPENDENCIES, 'needs the metrics engine dependencies (sqlglot, PyYAML, jsonschema, duckdb)')

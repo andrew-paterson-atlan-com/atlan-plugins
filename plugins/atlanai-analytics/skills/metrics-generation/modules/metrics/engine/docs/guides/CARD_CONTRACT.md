@@ -82,6 +82,7 @@ message names the card and the field.
 | a declared join with no FROM clause | the join's kind has nowhere else to live |
 | `aggregation.type` disagreeing with `formula` | `count` over a `COUNT(DISTINCT …)` says something untrue about itself |
 | a name that carries its own cut : `X by <one of its dimensions>` | nobody searching for the measure can find it |
+| *(not refused)* the same name when it is the one the source model declares for its measure | the engine names such a card as declared, and the name is often the level the measure is computed at (`Sales per Customer`); it is saved with a warning |
 | an example naming a statement that is not one of this metric's sources | an example is evidence somebody ran *this* |
 
 Three things are **reported, not refused**, because no rule can decide them from the card
