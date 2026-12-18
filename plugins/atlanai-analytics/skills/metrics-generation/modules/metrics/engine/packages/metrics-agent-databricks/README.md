@@ -184,10 +184,16 @@ dimensions are the view's fields under their own names. Databricks computes the 
 view's own expression, its `window` or `partition` block and a plain statement of what that
 block does to a grouping or a filter travel in the measure's tags (`metric_view.expr`,
 `metric_view.window`, `metric_view.partition`, `metric_view.behaviour`), for the card's
-author. The plain statement covers only the shapes compared with Databricks on rows: a
-coarser level (`partition.exclude`, or `range: all`), a finer level with its
-`outer_aggregate`, a running total (`cumulative`) and a trailing window; any other shape is
-said to be one the reader does not describe. Every other measure is written out as before, so
+author. The plain statement also ends the saved metric's description, word for word, because
+a compact read of a metric leaves the tags out and the description is then the only place a
+reader learns that a filter on one field does not move the number. So an author says what the
+number means and does not restate the statement. It covers only the shapes compared with
+Databricks on rows: a coarser level (`partition.exclude`, or `range: all`), a finer level
+with its `outer_aggregate` (and, for one finer field, what a filter on it does), a running
+total (`cumulative`) and a trailing window (and, for `semiadditive: last`, the number either
+gives when the query does not group by its order field); any other shape is said to be one
+the reader does not describe. A measure built on others names each measure with a block
+once. Every other measure is written out as before, so
 one view can give metrics over its tables and metrics over the view. Set
 `METRICS_AGENT_METRIC_VIEW_BY_REFERENCE=0` to refuse these measures by name instead.
 

@@ -28,6 +28,10 @@ this estate does not publish.
 Everything else : `description`, `population`, `exclusions`, `notes` : is for a person, and
 prose is exactly right there.
 
+Where a source statement's `bi_definitions` carry a `<vendor>.behaviour` annotation (what a
+grouping or a filter does to a number its model computes itself), the engine adds those words
+to the end of the `description`, word for word. Say what the number means; do not restate them.
+
 ### `source.sql` is the FROM clause
 
 Trident's `Source` is *"a table or SQL source"* and takes exactly one of `table` and

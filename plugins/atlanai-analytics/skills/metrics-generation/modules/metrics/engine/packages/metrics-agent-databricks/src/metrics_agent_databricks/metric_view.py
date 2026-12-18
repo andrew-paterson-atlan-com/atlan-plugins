@@ -549,7 +549,9 @@ def _behaviour(item: dict) -> list[str]:
     """What a `window` or `partition` block does to the number when the view is queried, in
     plain words. ONLY the shapes compared with Databricks on rows are put in words (a coarser
     level, a finer one with its outer aggregate, a running total, a trailing window); any
-    other shape is said to be one this reader does not describe, never guessed at."""
+    other shape is said to be one this reader does not describe, never guessed at. The same
+    holds within a shape: a filter on the finer field is put in words for ONE such field, and
+    the number an ungrouped time window gives for `semiadditive: last`, the cases compared."""
     out: list[str] = []
     across: list[str] = []
     part = item.get("partition")
@@ -559,7 +561,10 @@ def _behaviour(item: dict) -> list[str]:
         if finer and isinstance(outer, str) and outer.strip():
             out.append(f"It is computed in two steps: the expression once for each "
                        f"{_listed(finer)}, then the {outer.strip().upper()} of those values "
-                       f"for each row the query asks for.")
+                       f"for each row the query asks for."
+                       + (f" A filter on {finer[0]} narrows which {finer[0]} values are "
+                          f"read; grouping by it gives each one's own value."
+                          if len(finer) == 1 else ""))
         elif finer:
             out.append(f"It is computed once for each {_listed(finer)} first; how those values "
                        f"are then combined is not put in words here.")
@@ -579,6 +584,12 @@ def _behaviour(item: dict) -> list[str]:
         trailing = re.fullmatch(r"trailing (\d+) ([a-z]+)", span)
         stays = (f"A filter on {order} in a query chooses which values are shown; it does "
                  f"not cut the rows the number reads.")
+        # WITHOUT THE ORDER FIELD IN THE GROUPING the view stands on one value of it; which
+        # one is `semiadditive`, and only `last` was compared on rows.
+        if isinstance(w, dict) and str(w.get("semiadditive") or "").strip().lower() == "last":
+            stays += (f" Without {order} in the grouping, it is the value at the last {order} "
+                      f"the query's filters leave.")
+        stays += " Every other grouping and filter applies."
         if order and span == "all":
             across.append(order)
         elif order and span == "cumulative":
@@ -1321,7 +1332,9 @@ def _read(src: pathlib.Path) -> dict[str, Any]:
     elif ref_on and VIEW_ROLE in view.roles:
         ref_why = f"a join of the view is named `{VIEW_ROLE}`"
     referenced: dict[str, str] = {}                   # measure (lower) -> why by reference
-    behaves: dict[str, tuple[str, list[str]]] = {}    # measure (lower) -> (name, what it does)
+    # measure (lower) -> every measure with a block it rests on, itself included:
+    # {measure (lower): (name, what its block does to a grouping or a filter)}
+    behaves: dict[str, dict[str, tuple[str, str]]] = {}
     fallback = False                                  # by reference was wanted and not possible
     for item in declared:
         if not isinstance(item, dict):
@@ -1365,13 +1378,22 @@ def _read(src: pathlib.Path) -> dict[str, Any]:
                                                              default=str)})
                 # IN PLAIN WORDS, for the card's author: what a grouping or a filter does to
                 # this number. Its own block first, then each measure it is built on.
-                does = _behaviour(item) if block else []
+                # A measure built on others names EACH measure with a block ONCE, however
+                # many paths lead to it, and measures that behave alike share one sentence.
+                own = _behaviour(item) if block else []
+                under: dict[str, tuple[str, str]] = {}
                 for dep in built_on:
-                    dep_name, dep_does = behaves.get(dep, (dep, []))
-                    if dep_does:
-                        does.append(f"It reads {dep_name}, and for that measure: "
-                                    + " ".join(dep_does))
-                behaves[mname.lower()] = (mname, does)
+                    under.update(behaves.get(dep) or {})
+                does = list(own)
+                alike: dict[str, list[str]] = {}
+                for dep_name, dep_does in under.values():
+                    alike.setdefault(dep_does, []).append(dep_name)
+                for dep_does, names in alike.items():
+                    does.append(f"It reads {_listed(names)}, and for "
+                                f"{'those measures' if len(names) > 1 else 'that measure'}: "
+                                + dep_does)
+                behaves[mname.lower()] = ({mname.lower(): (mname, " ".join(own)), **under}
+                                          if own else under)
                 if does:
                     notes_of.append({"name": "metric_view.behaviour", "value": " ".join(does)})
                 m = {"name": mname, "home_table": VIEW_ROLE,
@@ -1543,7 +1565,7 @@ def _read(src: pathlib.Path) -> dict[str, Any]:
             f"view {view_name} itself, cut by the view's fields under their own names. The "
             f"view's own expression, its window or partition block, and what that block does "
             f"to a grouping or a filter in plain words (`metric_view.behaviour`) travel in the "
-            f"measure's tags, as text: "
+            f"measure's tags, as text; the plain words also end the card's description: "
             + ", ".join(sorted(m["name"] for m in measures if m["name"].lower() in referenced)))
 
     facts: dict[str, Any] = {

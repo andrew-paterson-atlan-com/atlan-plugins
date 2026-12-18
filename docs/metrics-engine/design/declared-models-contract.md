@@ -269,6 +269,12 @@ a filter travel in the measure's tags as text. It needs the view's three-part na
 `METRICS_AGENT_METRIC_VIEW_BY_REFERENCE=0` turns it off; either way such a measure is then
 refused by name.
 
+What the view does to a grouping or a filter is put in plain words for the shapes compared
+with Databricks on rows, and those words end the saved metric's description as well as
+travelling in its tags (an annotation a reader names `<vendor>.behaviour` is added to the
+description by the emit stage, `bi_tags.described`). A compact read of a metric leaves the
+tags out, so the description is where an answer learns that a filter does not move the number.
+
 Refused by name, in the reader's notes: a measure with a key the reader does
 not know, a filter on a measure reference that cannot be written into every aggregate of
 that measure, an
